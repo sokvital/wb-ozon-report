@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wb-ozon-report"
+version = "0.1.0"
+description = "Конвертер отчетов Ozon и Wildberries в финансовый отчет Excel"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.2,<4",
+    "openpyxl>=3.1,<4",
+    "xlrd>=2.0,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<9",
+]
+
+[project.scripts]
+wb-ozon-report = "wb_ozon_report:main"
+
+[tool.setuptools]
+py-modules = ["wb_ozon_report"]
