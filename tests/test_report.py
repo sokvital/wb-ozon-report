@@ -7,6 +7,34 @@ from openpyxl import Workbook, load_workbook
 import wb_ozon_report as report
 
 
+def test_ozon_api_accrual_is_converted_to_existing_accrual_columns():
+    rows = report._ozon_rows_from_accrual(
+        {
+            "posting": {
+                "products": [
+                    {
+                        "sku": 123,
+                        "offer_id": "item-1",
+                        "quantity": 2,
+                        "commission": {
+                            "seller_price": {"amount": "1000"},
+                            "sale_commission": {"amount": "-150"},
+                        },
+                        "delivery": {"services": [{"type_id": 7, "accrued": {"amount": "-50"}}]},
+                    }
+                ]
+            }
+        },
+        {7: "Логистика"},
+        "2026-12-01",
+    )
+
+    result = pd.DataFrame(rows)
+    assert set(result["Группа услуг"]) == {"Продажи", "Вознаграждение Ozon", "Услуги доставки"}
+    assert result.loc[result["Группа услуг"] == "Продажи", "Количество"].iloc[0] == 2
+    assert result["Сумма итого, руб."].sum() == 800
+
+
 def test_categorize_sales_and_advertising():
     assert report.categorize(
         {"Группа услуг": "Продажи", "Тип начисления": "Выручка"}
@@ -128,6 +156,58 @@ def test_build_ozon_articles_aggregates_sales_and_costs():
     assert result["Выручка"] == 1000
     assert result["Вознаграждение Ozon"] == -150
     assert result["ИТОГО к выплате"] == 850
+
+
+def test_build_ozon_articles_calculates_api_coinvest_from_prices():
+    source = pd.DataFrame(
+        {
+            "SKU": ["100", "100"], "Артикул": ["item", "item"],
+            "Группа услуг": ["Продажи", "Продажи"],
+            "Тип начисления": ["Выручка", "Выручка"],
+            "Количество": [1, 2], "Сумма итого, руб.": [1000, 2000],
+            "Статья": ["Выручка", "Выручка"],
+            "Цена продавца API": [1000, 1000], "Цена на сайте API": [800, 900],
+        }
+    )
+
+    result = report.build_ozon_articles(source).iloc[0]
+
+    assert result["Цена продавца API"] == 1000
+    assert round(result["Цена на сайте API"], 2) == round(2600 / 3, 2)
+    assert round(result["Соинвест Ozon, % API"], 2) == round((1000 - 2600 / 3) * 100 / 1000, 2)
+
+
+def test_build_ozon_articles_keeps_catalog_item_without_sales():
+    source = pd.DataFrame(
+        {
+            "SKU": ["100"], "Артикул": ["not-sold"], "Группа услуг": ["Каталог"],
+            "Тип начисления": [""], "Количество": [0], "Сумма итого, руб.": [0],
+            "Статья": ["Прочее"],
+        }
+    )
+
+    result = report.build_ozon_articles(source).iloc[0]
+
+    assert result["Артикул"] == "not-sold"
+    assert result["Продажи, шт"] == 0
+    assert result["ИТОГО к выплате"] == 0
+
+
+def test_build_ozon_articles_assigns_catalog_article_to_sales_by_sku():
+    source = pd.DataFrame(
+        {
+            "SKU": ["123", "123"], "Артикул": ["", "article-1"],
+            "Группа услуг": ["Продажи", "Каталог"],
+            "Тип начисления": ["Выручка", ""], "Количество": [2, 0],
+            "Сумма итого, руб.": [1000, 0], "Статья": ["Выручка", "Прочее"],
+        }
+    )
+
+    result = report.build_ozon_articles(source)
+
+    assert len(result) == 1
+    assert result.iloc[0]["Артикул"] == "article-1"
+    assert result.iloc[0]["Продажи, шт"] == 2
 
 
 def test_build_wb_articles_net_sales_and_payout():

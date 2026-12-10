@@ -5,14 +5,17 @@
 """
 
 import json
+import os
 import re
 import sys
+import threading
 import time
 import warnings
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+import requests
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
@@ -30,6 +33,197 @@ CONFIG_FILE = str(BASE_DIR / "config.json")
 FMT_INT   = "0"
 FMT_MONEY = "#,##0.00"
 FMT_PCT   = '0.00" %"'
+
+
+class MarketplaceAPIError(RuntimeError):
+    """Ошибка ответа API маркетплейса без вывода секретов в консоль."""
+
+
+def _api_post(url: str, headers: dict, payload: dict, timeout: int = 60, retries: int = 5):
+    """Выполняет запрос и превращает ответ API в понятную ошибку."""
+    response = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.RequestException as exc:
+            if attempt == retries:
+                raise MarketplaceAPIError(f"Не удалось подключиться к API: {exc}") from exc
+            time.sleep(attempt)
+            continue
+        if response.status_code != 429:
+            break
+        retry_after = response.headers.get("Retry-After", "")
+        try:
+            delay = max(1, min(float(retry_after), 60))
+        except ValueError:
+            delay = min(2 * attempt, 10)
+        if attempt < retries:
+            print(f"  Лимит API, жду {delay:g} сек. (попытка {attempt}/{retries})...")
+            time.sleep(delay)
+    if response is None:
+        raise MarketplaceAPIError("Не удалось получить ответ API.")
+    if response.status_code == 204:
+        return None
+    if not response.ok:
+        try:
+            details = response.json()
+        except ValueError:
+            details = response.text
+        raise MarketplaceAPIError(f"API вернул {response.status_code}: {str(details)[:500]}")
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise MarketplaceAPIError("API вернул ответ не в JSON-формате") from exc
+
+
+def _money(value) -> float:
+    """Число или объект Ozon {amount, currency} -> float."""
+    if isinstance(value, dict):
+        value = value.get("amount", 0)
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ask_secret(prompt: str, env_name: str) -> str:
+    value = os.getenv(env_name, "").strip()
+    if value:
+        print(f"  Использую {env_name} из переменной окружения.")
+        return value
+    return input(prompt).strip()
+
+
+def ask_period_calendar(parent=None) -> tuple[str, str] | None:
+    """Диалог выбора диапазона дат без сторонних библиотек."""
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except Exception:
+        return None
+
+    today = date.today()
+    selected_start = today.replace(day=1)
+    selected_end = today
+    shown_month = today.replace(day=1)
+    result = []
+
+    try:
+        owns_root = parent is None
+        root = parent or tk.Tk()
+        if owns_root:
+            root.withdraw()
+        dialog = tk.Toplevel(root)
+        dialog.title("Период отчёта")
+        dialog.resizable(False, False)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.lift()
+        dialog.focus_force()
+
+        title = tk.StringVar()
+        hint = tk.StringVar()
+        days_frame = tk.Frame(dialog, padx=12, pady=6)
+
+        def previous_month():
+            nonlocal shown_month
+            shown_month = (shown_month - timedelta(days=1)).replace(day=1)
+            redraw()
+
+        def next_month():
+            nonlocal shown_month
+            next_first = shown_month.replace(day=28) + timedelta(days=4)
+            shown_month = next_first.replace(day=1)
+            redraw()
+
+        def choose(day: date):
+            nonlocal selected_start, selected_end
+            if selected_end is not None:
+                selected_start, selected_end = day, None
+            elif day < selected_start:
+                selected_start, selected_end = day, selected_start
+            else:
+                selected_end = day
+            redraw()
+
+        def redraw():
+            for child in days_frame.winfo_children():
+                child.destroy()
+            title.set(shown_month.strftime("%B %Y").capitalize())
+            if selected_end is None:
+                hint.set(f"Начало: {selected_start:%d.%m.%Y}. Выберите дату окончания.")
+            else:
+                hint.set(f"Период: {selected_start:%d.%m.%Y} — {selected_end:%d.%m.%Y}")
+            for col, name in enumerate(("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")):
+                tk.Label(days_frame, text=name, width=4, font=("Segoe UI", 9, "bold")).grid(
+                    row=0, column=col, padx=1, pady=(0, 2))
+            first_weekday = shown_month.weekday()
+            next_first = (shown_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+            days_in_month = (next_first - timedelta(days=1)).day
+            for number in range(1, days_in_month + 1):
+                current = shown_month.replace(day=number)
+                index = first_weekday + number - 1
+                row, col = divmod(index, 7)
+                selected = selected_end is not None and selected_start <= current <= selected_end
+                background = "#1F4E79" if selected else "SystemButtonFace"
+                foreground = "white" if selected else "black"
+                tk.Button(days_frame, text=str(number), width=4, relief="flat",
+                          bg=background, fg=foreground, activebackground="#5B9BD5",
+                          command=lambda value=current: choose(value)).grid(
+                              row=row + 1, column=col, padx=1, pady=1)
+
+        def accept():
+            if selected_end is None:
+                messagebox.showinfo("Период отчёта", "Выберите дату окончания периода.", parent=dialog)
+                return
+            result.extend((selected_start.isoformat(), selected_end.isoformat()))
+            dialog.destroy()
+
+        nav = tk.Frame(dialog, padx=12, pady=8)
+        tk.Button(nav, text="‹", width=4, command=previous_month).pack(side="left")
+        tk.Label(nav, textvariable=title, width=18, font=("Segoe UI", 11, "bold")).pack(side="left")
+        tk.Button(nav, text="›", width=4, command=next_month).pack(side="left")
+        nav.pack()
+        tk.Label(dialog, textvariable=hint, padx=12).pack()
+        days_frame.pack()
+        buttons = tk.Frame(dialog, padx=12, pady=8)
+        tk.Button(buttons, text="Отмена", command=dialog.destroy).pack(side="right", padx=(6, 0))
+        tk.Button(buttons, text="Выбрать", command=accept).pack(side="right")
+        buttons.pack(fill="x")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        redraw()
+        root.wait_window(dialog)
+        if owns_root:
+            root.destroy()
+    except Exception:
+        try:
+            if owns_root:
+                root.destroy()
+        except Exception:
+            pass
+        if parent is not None:
+            raise
+        return None
+    return tuple(result) if result else None
+
+
+def ask_api_period() -> tuple[str, str]:
+    selected = ask_period_calendar()
+    if selected:
+        return selected
+    today = date.today()
+    default_from = today.replace(day=1).isoformat()
+    default_to = today.isoformat()
+    print(f"Период в формате ГГГГ-ММ-ДД [по умолчанию {default_from} — {default_to}]")
+    date_from = input("  С: ").strip() or default_from
+    date_to = input("  По: ").strip() or default_to
+    try:
+        start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
+    except ValueError as exc:
+        raise MarketplaceAPIError("Дата должна быть в формате ГГГГ-ММ-ДД.") from exc
+    if start > end:
+        raise MarketplaceAPIError("Дата начала не может быть позже даты окончания.")
+    return start.isoformat(), end.isoformat()
 
 
 # ================================================================
@@ -306,6 +500,21 @@ def normalize_ozon(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_ozon_articles(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    # В начислениях Ozon часто передаётся SKU без offer_id, а в каталоге —
+    # оба значения. Подставляем артикул каталога до группировки, чтобы
+    # проданные товары не распадались на две строки (с количеством и без него).
+    if {"SKU", "Артикул", "Группа услуг"}.issubset(df.columns):
+        catalog = df[df["Группа услуг"] == "Каталог"][["SKU", "Артикул"]].copy()
+        catalog["SKU"] = catalog["SKU"].fillna("").astype(str)
+        catalog["Артикул"] = catalog["Артикул"].fillna("").astype(str).str.strip()
+        article_by_sku = (catalog[catalog["Артикул"] != ""]
+                          .drop_duplicates("SKU").set_index("SKU")["Артикул"].to_dict())
+        current_articles = df["Артикул"].fillna("").astype(str).str.strip()
+        sku_values = df["SKU"].fillna("").astype(str)
+        missing_article = current_articles == ""
+        df.loc[missing_article, "Артикул"] = sku_values[missing_article].map(article_by_sku).fillna("")
+
     rows = []
     for (sku, art), g in df.groupby(["SKU", "Артикул"], dropna=False):
         def total(cat):
@@ -340,6 +549,23 @@ def build_ozon_articles(df: pd.DataFrame) -> pd.DataFrame:
                     + fbo + delivery + partners + other + comp)
         payout   = total_sales + accruals
 
+        sale_rows = g[(g["Группа услуг"] == "Продажи") & (g["Тип начисления"] == "Выручка")]
+
+        def weighted_price(column):
+            if column not in sale_rows.columns or sale_rows.empty:
+                return None
+            prices = pd.to_numeric(sale_rows[column], errors="coerce")
+            qty = pd.to_numeric(sale_rows["Количество"], errors="coerce").fillna(0)
+            valid = prices.notna() & (qty > 0)
+            if not valid.any():
+                return None
+            return float((prices[valid] * qty[valid]).sum() / qty[valid].sum())
+
+        seller_price = weighted_price("Цена продавца API")
+        site_price = weighted_price("Цена на сайте API")
+        coinvest_pct = ((seller_price - site_price) * 100 / seller_price
+                        if seller_price not in (None, 0) and site_price is not None else None)
+
         rows.append({
             "SKU": sku or "—",
             "Артикул": art or "Без привязки к SKU",
@@ -361,6 +587,9 @@ def build_ozon_articles(df: pd.DataFrame) -> pd.DataFrame:
             "Компенсации и декомпенсации": comp,
             "Итого начисления": accruals,
             "ИТОГО к выплате": payout,
+            "Цена продавца API": seller_price,
+            "Цена на сайте API": site_price,
+            "Соинвест Ozon, % API": coinvest_pct,
         })
 
     res = pd.DataFrame(rows)
@@ -630,6 +859,231 @@ def build_wb_articles(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ================================================================
+#                         API МАРКЕТПЛЕЙСОВ
+# ================================================================
+
+def _ozon_group_for_fee(type_name: str) -> str:
+    name = type_name.lower()
+    if any(word in name for word in ("реклам", "продвиж", "клик", "отзыв")):
+        return "Продвижение и реклама"
+    if any(word in name for word in ("достав", "логист", "последн", "магистрал")):
+        return "Услуги доставки"
+    if "хранен" in name:
+        return "Услуги FBO"
+    if any(word in name for word in ("штраф", "неустойк", "корректир")):
+        return "Другие услуги и штрафы"
+    return "Другие услуги и штрафы"
+
+
+def _ozon_rows_from_accrual(accrual: dict, type_names: dict, accrual_date: str) -> list[dict]:
+    """Приводит актуальный ответ Ozon accrual/by-day к таблице «Начисления»."""
+    rows = []
+    posting = accrual.get("posting") or {}
+    products = posting.get("products") or []
+    for product in products:
+        sku = product.get("sku") or product.get("product_id") or ""
+        article = product.get("offer_id") or product.get("seller_sku") or ""
+        qty = _money(product.get("quantity")) or 1
+        commission = product.get("commission") or {}
+        for group, typ, amount in (
+            ("Продажи", "Выручка", _money(commission.get("seller_price"))),
+            ("Вознаграждение Ozon", "Вознаграждение Ozon", _money(commission.get("sale_commission"))),
+            ("Баллы за скидки", "Баллы за скидки", _money(commission.get("bonus"))),
+        ):
+            if amount:
+                rows.append({"Дата начисления": accrual_date, "Группа услуг": group,
+                             "Тип начисления": typ, "SKU": sku, "Артикул": article,
+                             "Количество": qty if group == "Продажи" else 0,
+                             "Сумма итого, руб.": amount,
+                             "Цена продавца API": _money(commission.get("seller_price")) if group == "Продажи" else None,
+                             "Цена на сайте API": _money(commission.get("sale_price")) if group == "Продажи" else None,
+                             "Соинвест Ozon API": _money(commission.get("coinvestment")) if group == "Продажи" else None})
+        for service in (product.get("delivery") or {}).get("services", []) or []:
+            amount = _money(service.get("accrued"))
+            if amount:
+                typ = type_names.get(service.get("type_id"), f"Услуга {service.get('type_id', '')}")
+                rows.append({"Дата начисления": accrual_date,
+                             "Группа услуг": _ozon_group_for_fee(typ), "Тип начисления": typ,
+                             "SKU": sku, "Артикул": article, "Количество": 0,
+                             "Сумма итого, руб.": amount})
+    for group in (accrual.get("item_fees") or {}).get("fees", []) or []:
+        for fee in group.get("fees", []) or []:
+            amount = _money(fee.get("accrued"))
+            if amount:
+                typ = type_names.get(fee.get("type_id"), f"Услуга {fee.get('type_id', '')}")
+                rows.append({"Дата начисления": accrual_date,
+                             "Группа услуг": _ozon_group_for_fee(typ), "Тип начисления": typ,
+                             "SKU": "", "Артикул": "", "Количество": 0,
+                             "Сумма итого, руб.": amount})
+    fee = accrual.get("non_item_fee") or {}
+    if fee:
+        amount = _money(fee.get("accrued"))
+        if amount:
+            typ = type_names.get(fee.get("type_id"), f"Услуга {fee.get('type_id', '')}")
+            rows.append({"Дата начисления": accrual_date, "Группа услуг": _ozon_group_for_fee(typ),
+                         "Тип начисления": typ, "SKU": "", "Артикул": "", "Количество": 0,
+                         "Сумма итого, руб.": amount})
+    return rows
+
+
+def fetch_ozon_catalog(headers: dict) -> list[dict]:
+    """Возвращает все карточки Ozon как нулевые строки для общей сводки."""
+    base = "https://api-seller.ozon.ru"
+    url = f"{base}/v3/product/list"
+    last_id, products = "", []
+    while True:
+        data = _api_post(url, headers, {"filter": {"visibility": "ALL"},
+                                        "last_id": last_id, "limit": 1000}) or {}
+        result = data.get("result", {})
+        items = result.get("items", []) or []
+        products.extend(items)
+        next_id = result.get("last_id") or ""
+        if not items or not next_id or next_id == last_id:
+            break
+        last_id = next_id
+    # В начислениях Ozon передаёт SKU, а product/list — product_id. Это разные
+    # идентификаторы: получаем SKU карточек отдельным запросом, иначе продажи
+    # и артикулы оказываются в разных строках и себестоимость не находится.
+    sku_by_product = {}
+    product_ids = [item.get("product_id") for item in products if item.get("product_id")]
+    for start in range(0, len(product_ids), 1000):
+        data = _api_post(f"{base}/v3/product/info/list", headers,
+                         {"product_id": product_ids[start:start + 1000]}) or {}
+        for item in data.get("items", []) or []:
+            stocks = item.get("stocks") or {}
+            stock_rows = stocks.get("stocks", []) if isinstance(stocks, dict) else stocks
+            skus = [str(stock.get("sku")) for stock in stock_rows or [] if stock.get("sku")]
+            sku_by_product[str(item.get("id") or item.get("product_id"))] = skus
+
+    catalog_rows = []
+    for item in products:
+        product_id = str(item.get("product_id", ""))
+        skus = sku_by_product.get(product_id) or [product_id]
+        for sku in dict.fromkeys(skus):
+            catalog_rows.append({"Дата начисления": None, "Группа услуг": "Каталог",
+                                 "Тип начисления": "", "SKU": sku,
+                                 "Артикул": item.get("offer_id", ""), "Количество": 0,
+                                 "Сумма итого, руб.": 0})
+    print(f"  Ozon API: в каталог добавлено SKU: {len(catalog_rows)}")
+    return catalog_rows
+
+
+def fetch_ozon_api(date_from: str, date_to: str) -> pd.DataFrame:
+    """Загружает начисления Ozon из актуального Seller API без файлов отчёта."""
+    client_id = _ask_secret("Client ID Ozon (не сохраняется): ", "OZON_CLIENT_ID")
+    api_key = _ask_secret("API-ключ Ozon (не сохраняется): ", "OZON_API_KEY")
+    if not client_id or not api_key:
+        raise MarketplaceAPIError("Для Ozon нужны Client ID и API-ключ.")
+    headers = {"Client-Id": client_id, "Api-Key": api_key, "Content-Type": "application/json"}
+    base = "https://api-seller.ozon.ru"
+    type_data = _api_post(f"{base}/v1/finance/accrual/types", headers, {}) or {}
+    type_names = {item.get("id"): item.get("description") or item.get("name") or "Услуга"
+                  for item in type_data.get("accrual_types", [])}
+    rows, current, finish = [], date.fromisoformat(date_from), date.fromisoformat(date_to)
+    while current <= finish:
+        day, last_id, page_count = current.isoformat(), "", 0
+        print(f"  Ozon API: {day}")
+        while True:
+            page_count += 1
+            if page_count > 1000:
+                raise MarketplaceAPIError(f"Слишком много страниц начислений за {day}.")
+            data = _api_post(f"{base}/v1/finance/accrual/by-day", headers,
+                             {"date": day, "last_id": last_id}) or {}
+            accruals = data.get("accruals", []) or []
+            for accrual in accruals:
+                rows.extend(_ozon_rows_from_accrual(accrual, type_names, day))
+            next_id = data.get("last_id") or ""
+            if not accruals or not next_id or next_id == last_id:
+                break
+            last_id = next_id
+        current += timedelta(days=1)
+    # Добавляем карточки без продаж: они попадут в группировку с нулевыми суммами.
+    rows.extend(fetch_ozon_catalog(headers))
+    if not rows:
+        raise MarketplaceAPIError("Ozon API не вернул ни начислений, ни карточек товаров.")
+    return pd.DataFrame(rows)
+
+
+def fetch_wb_catalog() -> list[dict]:
+    """Загружает все активные карточки WB для включения в сводку с нулевыми продажами."""
+    token = _ask_secret("Токен WB с доступом «Контент» (не сохраняется): ", "WB_CONTENT_TOKEN")
+    if not token:
+        raise MarketplaceAPIError("Для полного списка WB нужен токен категории «Контент».")
+    url = "https://content-api.wildberries.ru/content/v2/get/cards/list"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+    cursor, rows = {}, []
+    while True:
+        payload = {"settings": {"cursor": {"limit": 100, **cursor},
+                                "filter": {"withPhoto": -1}, "sort": {"ascending": True}}}
+        data = _api_post(url, headers, payload) or {}
+        cards = data.get("cards", []) or []
+        for card in cards:
+            rows.append({"Предмет": card.get("subjectName", ""),
+                         "Код номенклатуры": card.get("nmID", ""),
+                         "Артикул поставщика": card.get("vendorCode", ""),
+                         "Тип документа": "", "Обоснование для оплаты": "", "Кол-во": 0})
+        next_cursor = data.get("cursor", {}) or {}
+        next_nm_id, next_updated = next_cursor.get("nmID"), next_cursor.get("updatedAt")
+        if not cards or not next_nm_id or not next_updated:
+            break
+        cursor = {"nmID": next_nm_id, "updatedAt": next_updated}
+    print(f"  WB API: в каталог добавлено карточек: {len(rows)}")
+    return rows
+
+
+def fetch_wb_api(date_from: str, date_to: str) -> pd.DataFrame:
+    """Загружает детализацию финансовых отчётов WB из действующего API v1."""
+    token = _ask_secret("Токен WB с доступом «Финансы» (не сохраняется): ", "WB_API_TOKEN")
+    if not token:
+        raise MarketplaceAPIError("Для WB нужен токен категории «Финансы».")
+    url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+    field_map = {
+        "subjectName": "Предмет", "nmId": "Код номенклатуры", "vendorCode": "Артикул поставщика",
+        "docTypeName": "Тип документа", "sellerOperName": "Обоснование для оплаты",
+        "quantity": "Кол-во", "officeName": "Склад", "deliveryAmount": "Количество доставок",
+        "returnAmount": "Количество возврата", "retailAmount": "Вайлдберриз реализовал Товар (Пр)",
+        "forPay": "К перечислению Продавцу за реализованный Товар", "deliveryService": "Услуги по доставке товара покупателю",
+        "penalty": "Общая сумма штрафов", "paidAcceptance": "Операции на приемке", "paidStorage": "Хранение",
+        "deduction": "Удержания", "retailPrice": "Цена розничная", "commissionPercent": "Размер кВВ, %",
+        "vw": "Вознаграждение Вайлдберриз (ВВ), без НДС", "vwNds": "НДС с Вознаграждения Вайлдберриз",
+        "acquiringFee": "Компенсация платёжных услуг/Комиссия за интеграцию платёжных сервисов",
+        "saleDt": "Дата продажи", "orderDt": "Дата заказа покупателем",
+    }
+    records, cursor = [], 0
+    page_limit = 100000
+    while True:
+        payload = {"dateFrom": date_from, "dateTo": date_to, "period": "weekly",
+                   "limit": page_limit, "rrdId": cursor}
+        data = _api_post(url, headers, payload)
+        if data is None:
+            break
+        if not isinstance(data, list):
+            raise MarketplaceAPIError("Неожиданный формат ответа WB API.")
+        if not data:
+            break
+        records.extend(data)
+        # Лимит WB — один запрос в минуту. Обычно ответ существенно меньше
+        # 100 000 строк, поэтому не запрашиваем пустую «следующую страницу»
+        # и не расходуем лишний запрос, который приводит к 429.
+        if len(data) < page_limit:
+            break
+        next_cursor = data[-1].get("rrdId")
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+        print(f"  WB API: получено строк {len(records)}")
+        print("  WB ограничивает запросы: жду 60 секунд перед следующей страницей...")
+        time.sleep(60)
+    financial_rows = [{target: item.get(source, "") for source, target in field_map.items()}
+                      for item in records]
+    catalog_rows = fetch_wb_catalog()
+    if not financial_rows and not catalog_rows:
+        raise MarketplaceAPIError("WB API не вернул ни детализации, ни карточек товаров.")
+    return pd.DataFrame(financial_rows + catalog_rows)
+
+
+# ================================================================
 #                       СТИЛИ / ХЕЛПЕРЫ
 # ================================================================
 
@@ -758,8 +1212,8 @@ def write_ozon_articles_sheet(wb, articles):
     # Итоговая структура столбцов:
     #  A  SKU
     #  B  Артикул
-    #  C  Средняя Цена продавца
-    #  D  Средняя цена уплаченная покупателем
+    #  C  Средняя цена продавца (из API Ozon)
+    #  D  Средняя цена на сайте (из API Ozon)
     #  E  Средняя цена полученная на р/с
     #  F  Продажи, шт
     #  G  Доставки, шт
@@ -791,7 +1245,7 @@ def write_ozon_articles_sheet(wb, articles):
     headers = [
         "SKU", "Артикул",
         "Средняя Цена\nпродавца",
-        "Средняя цена\nуплаченная\nпокупателем",
+        "Средняя цена\nна сайте Ozon",
         "Средняя цена\nполученная\nна р/с",
         "Продажи,\nшт",
         "Доставки,\nшт",
@@ -834,14 +1288,20 @@ def write_ozon_articles_sheet(wb, articles):
         ws.cell(row=r, column=1, value=a["SKU"])
         ws.cell(row=r, column=2, value=a["Артикул"])
 
-        # C — Средняя Цена продавца = Итого продажи / Продажи, шт
-        ws.cell(row=r, column=3,
-                value=f'=IF(F{r}=0,"",ROUND(N{r}/F{r},2))'
-                ).number_format = FMT_MONEY
+        seller_price = a.get("Цена продавца API")
+        site_price = a.get("Цена на сайте API")
+        coinvest_pct = a.get("Соинвест Ozon, % API")
+        has_api_prices = pd.notna(seller_price) and pd.notna(site_price)
 
-        # D — Средняя цена уплаченная покупателем = Выручка / Продажи, шт
+        # Для API используем исходные цены Ozon. Для старых Excel-выгрузок
+        # сохраняем прежний расчёт, так как этих полей в них нет.
+        ws.cell(row=r, column=3,
+                value=round(float(seller_price), 2) if has_api_prices
+                else f'=IF(F{r}=0,"",ROUND(N{r}/F{r},2))'
+                ).number_format = FMT_MONEY
         ws.cell(row=r, column=4,
-                value=f'=IF(F{r}=0,"",ROUND(K{r}/F{r},2))'
+                value=round(float(site_price), 2) if has_api_prices
+                else f'=IF(F{r}=0,"",ROUND(K{r}/F{r},2))'
                 ).number_format = FMT_MONEY
 
         # E — Средняя цена полученная на р/с = ИТОГО к выплате / Продажи, шт
@@ -866,9 +1326,10 @@ def write_ozon_articles_sheet(wb, articles):
 
         ws.cell(row=r, column=14, value=f"=K{r}+L{r}+M{r}").number_format = FMT_MONEY
 
-        # O — Соинвест Ozon = (Программы партнёров + Баллы за скидки) / Итого продажи × 100
+        # O — Соинвест = разница между ценой продавца и ценой на сайте Ozon.
         ws.cell(row=r, column=15,
-                value=f'=IF(N{r}=0,"",ROUND((L{r}+M{r})*100/N{r},2))'
+                value=round(float(coinvest_pct), 2) if pd.notna(coinvest_pct)
+                else f'=IF(N{r}=0,"",ROUND((L{r}+M{r})*100/N{r},2))'
                 ).number_format = FMT_PCT
 
         # P — Вознаграждение Ozon (отрицательное)
@@ -1387,9 +1848,13 @@ def write_wb_metrics_sheet(wb, articles, tax_rate):
 #                        ПАЙПЛАЙНЫ
 # ================================================================
 
-def run_ozon_pipeline(paths):
+def run_ozon_pipeline(paths, output_dir: Path | None = None, output_name: str | None = None):
     print("Читаю и склеиваю...")
     merged = read_ozon_all(paths)
+    return run_ozon_dataframe(merged, output_dir or Path(paths[0]).parent, output_name)
+
+
+def run_ozon_dataframe(merged: pd.DataFrame, output_dir: Path, output_name: str | None = None):
     print(f"  строк после склейки: {len(merged)}")
 
     period = period_from_ozon(merged)
@@ -1423,8 +1888,10 @@ def run_ozon_pipeline(paths):
         print("  Все артикулы найдены в config.")
 
     platform_tag = "Ozon"
-    out_name = f"report_{platform_tag}_{period}.xlsx"
-    out_path = Path(paths[0]).parent / out_name
+    out_name = output_name.strip() if output_name else f"report_{platform_tag}_{period}.xlsx"
+    if not out_name.lower().endswith(".xlsx"):
+        out_name += ".xlsx"
+    out_path = output_dir / out_name
     print(f"Выход: {out_path}")
 
     if is_open_in_excel(out_path):
@@ -1444,9 +1911,13 @@ def run_ozon_pipeline(paths):
     print(f"Файл: {actual_path}")
 
 
-def run_wb_pipeline(paths):
+def run_wb_pipeline(paths, output_dir: Path | None = None, output_name: str | None = None):
     print("Читаю и склеиваю...")
     merged = read_wb_all(paths)
+    return run_wb_dataframe(merged, output_dir or Path(paths[0]).parent, output_name)
+
+
+def run_wb_dataframe(merged: pd.DataFrame, output_dir: Path, output_name: str | None = None):
     print(f"  строк после склейки: {len(merged)}")
 
     period = period_from_wb(merged)
@@ -1478,8 +1949,10 @@ def run_wb_pipeline(paths):
     else:
         print("  Все артикулы найдены в config.")
 
-    out_name = f"report_WB_{period}.xlsx"
-    out_path = Path(paths[0]).parent / out_name
+    out_name = output_name.strip() if output_name else f"report_WB_{period}.xlsx"
+    if not out_name.lower().endswith(".xlsx"):
+        out_name += ".xlsx"
+    out_path = output_dir / out_name
     print(f"Выход: {out_path}")
 
     if is_open_in_excel(out_path):
@@ -1505,8 +1978,28 @@ def run_wb_pipeline(paths):
 #                               MAIN
 # ================================================================
 
-def main():
+def run_console():
     print("=== Конвертер отчётов Ozon / Wildberries ===")
+    print("Источник данных: 1 — Excel-файлы, 2 — API Ozon, 3 — API Wildberries")
+    source = input("Выберите источник [1]: ").strip() or "1"
+    if source in {"2", "3"}:
+        try:
+            date_from, date_to = ask_api_period()
+            output_dir = BASE_DIR / "reports"
+            output_dir.mkdir(exist_ok=True)
+            if source == "2":
+                print("Получаю начисления из Ozon API...")
+                run_ozon_dataframe(fetch_ozon_api(date_from, date_to), output_dir)
+            else:
+                print("Получаю детализацию из WB API...")
+                run_wb_dataframe(fetch_wb_api(date_from, date_to), output_dir)
+        except MarketplaceAPIError as exc:
+            print(f"Ошибка API: {exc}")
+            sys.exit(1)
+        return
+    if source != "1":
+        print("Неизвестный вариант источника.")
+        sys.exit(1)
     paths = ask_input_files()
     print(f"Выбрано файлов: {len(paths)}")
     for p in paths:
@@ -1528,6 +2021,206 @@ def main():
         run_wb_pipeline(paths)
     else:
         run_ozon_pipeline(paths)
+
+
+def run_desktop_app():
+    """Главное окно приложения: работа без ввода команд в консоли."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    root = tk.Tk()
+    root.title("Финансовые отчёты Ozon / Wildberries")
+    root.resizable(False, False)
+    root.configure(padx=16, pady=14)
+
+    source = tk.StringVar(value="ozon")
+    period = [date.today().replace(day=1).isoformat(), date.today().isoformat()]
+    period_label = tk.StringVar(value=f"{period[0]} — {period[1]}")
+    status = tk.StringVar(value="Выберите источник, период и нажмите «Сформировать отчёт».")
+    selected_files = []
+    files_label = tk.StringVar(value="Файлы не выбраны")
+    ozon_client = tk.StringVar(value=os.getenv("OZON_CLIENT_ID", ""))
+    ozon_key = tk.StringVar(value=os.getenv("OZON_API_KEY", ""))
+    wb_token = tk.StringVar(value=os.getenv("WB_API_TOKEN", ""))
+    output_dir = tk.StringVar(value=str(BASE_DIR / "reports"))
+    output_name = tk.StringVar()
+    last_default_name = [""]
+
+    def update_default_name(*_):
+        tag = {"ozon": "Ozon", "wb": "WB", "files": "отчёт"}[source.get()]
+        default = f"report_{tag}_{period[0]}-{period[1]}.xlsx"
+        if not output_name.get().strip() or output_name.get() == last_default_name[0]:
+            output_name.set(default)
+        last_default_name[0] = default
+
+    update_default_name()
+    source.trace_add("write", update_default_name)
+
+    frame = ttk.LabelFrame(root, text="Источник данных", padding=10)
+    frame.grid(row=0, column=0, sticky="ew")
+    ttk.Radiobutton(frame, text="Ozon API", variable=source, value="ozon").grid(row=0, column=0, padx=(0, 14))
+    ttk.Radiobutton(frame, text="Wildberries API", variable=source, value="wb").grid(row=0, column=1, padx=(0, 14))
+    ttk.Radiobutton(frame, text="Скачанные Excel-файлы", variable=source, value="files").grid(row=0, column=2)
+
+    credentials = ttk.LabelFrame(root, text="Доступ к API", padding=10)
+    credentials.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+    for column in range(3):
+        credentials.columnconfigure(column, weight=1)
+    ttk.Label(credentials, text="Ozon Client ID").grid(row=0, column=0, sticky="w")
+    ozon_client_entry = ttk.Entry(credentials, textvariable=ozon_client, width=26)
+    ozon_client_entry.grid(row=1, column=0, padx=(0, 8))
+    ttk.Label(credentials, text="Ozon API key").grid(row=0, column=1, sticky="w")
+    ozon_key_entry = ttk.Entry(credentials, textvariable=ozon_key, width=30, show="•")
+    ozon_key_entry.grid(row=1, column=1, padx=(0, 8))
+    ttk.Label(credentials, text="WB токен «Финансы + Контент»").grid(row=0, column=2, sticky="w")
+    wb_token_entry = ttk.Entry(credentials, textvariable=wb_token, width=30, show="•")
+    wb_token_entry.grid(row=1, column=2)
+
+    controls = ttk.LabelFrame(root, text="Период и файлы", padding=10)
+    controls.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+
+    def choose_period():
+        try:
+            selected = ask_period_calendar(root)
+        except Exception as exc:
+            messagebox.showerror("Календарь", f"Не удалось открыть календарь: {exc}", parent=root)
+            return
+        if selected:
+            period[:] = selected
+            period_label.set(f"{selected[0]} — {selected[1]}")
+            update_default_name()
+
+    def choose_files():
+        selected = filedialog.askopenfilenames(
+            parent=root, title="Выберите отчёты Ozon или Wildberries",
+            filetypes=[("Excel-файлы", "*.xlsx *.xls"), ("Все файлы", "*.*")])
+        selected_files[:] = list(selected)
+        files_label.set(f"Выбрано файлов: {len(selected_files)}" if selected_files else "Файлы не выбраны")
+
+    ttk.Button(controls, text="Выбрать период…", command=choose_period).grid(row=0, column=0, sticky="w")
+    ttk.Label(controls, textvariable=period_label).grid(row=0, column=1, padx=(10, 24), sticky="w")
+    ttk.Button(controls, text="Выбрать Excel-файлы…", command=choose_files).grid(row=0, column=2)
+    ttk.Label(controls, textvariable=files_label).grid(row=1, column=2, pady=(5, 0))
+
+    save_frame = ttk.LabelFrame(root, text="Сохранение отчёта", padding=10)
+    save_frame.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+
+    def choose_output_dir():
+        chosen = filedialog.askdirectory(parent=root, title="Выберите папку для отчёта", initialdir=output_dir.get())
+        if chosen:
+            output_dir.set(chosen)
+
+    ttk.Label(save_frame, text="Папка:").grid(row=0, column=0, sticky="w")
+    ttk.Entry(save_frame, textvariable=output_dir, width=61).grid(row=0, column=1, padx=6)
+    ttk.Button(save_frame, text="Выбрать…", command=choose_output_dir).grid(row=0, column=2)
+    ttk.Label(save_frame, text="Имя файла:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+    ttk.Entry(save_frame, textvariable=output_name, width=40).grid(row=1, column=1, sticky="w", padx=6, pady=(8, 0))
+    ttk.Label(save_frame, text="Необязательно; .xlsx добавится автоматически.").grid(
+        row=1, column=2, sticky="w", pady=(8, 0))
+
+    def paste_into(widget):
+        try:
+            widget.delete(0, "end")
+            widget.insert(0, root.clipboard_get())
+            widget.focus_set()
+        except tk.TclError:
+            messagebox.showerror("Буфер обмена", "В буфере обмена нет текста.", parent=root)
+        return "break"
+
+    def paste_shortcut(event, widget):
+        # В русской раскладке Windows Ctrl+V приходит как «м»/Cyrillic_em.
+        if (event.keysym.lower() in {"v", "м", "cyrillic_em"}
+                or event.keycode in {77, 86} or event.char == "\x16"):
+            return paste_into(widget)
+
+    for entry in (ozon_client_entry, ozon_key_entry, wb_token_entry):
+        entry.bind("<Control-KeyPress>", lambda event, widget=entry: paste_shortcut(event, widget))
+        entry.bind("<Shift-Insert>", lambda event, widget=entry: paste_into(widget))
+        entry.bind("<<Paste>>", lambda event, widget=entry: paste_into(widget))
+
+    actions = ttk.Frame(root)
+    actions.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+    generate = ttk.Button(actions, text="Сформировать отчёт")
+    generate.pack(side="left")
+    ttk.Label(actions, textvariable=status, wraplength=620).pack(side="left", padx=12)
+
+    def complete(message, error=False):
+        generate.configure(state="normal")
+        status.set(message)
+        if error:
+            messagebox.showerror("Отчёт не сформирован", message, parent=root)
+        else:
+            messagebox.showinfo("Готово", message, parent=root)
+
+    def work(settings):
+        old_env = {key: os.environ.get(key) for key in
+                   ("OZON_CLIENT_ID", "OZON_API_KEY", "WB_API_TOKEN", "WB_CONTENT_TOKEN")}
+        try:
+            if settings["source"] == "ozon":
+                os.environ.update({"OZON_CLIENT_ID": settings["ozon_client"], "OZON_API_KEY": settings["ozon_key"]})
+                if not settings["ozon_client"] or not settings["ozon_key"]:
+                    raise MarketplaceAPIError("Введите Client ID и API-ключ Ozon.")
+                run_ozon_dataframe(fetch_ozon_api(*period), Path(settings["output_dir"]), settings["output_name"])
+            elif settings["source"] == "wb":
+                os.environ.update({"WB_API_TOKEN": settings["wb_token"], "WB_CONTENT_TOKEN": settings["wb_token"]})
+                if not settings["wb_token"]:
+                    raise MarketplaceAPIError("Введите токен WB с доступами «Финансы» и «Контент».")
+                run_wb_dataframe(fetch_wb_api(*period), Path(settings["output_dir"]), settings["output_name"])
+            else:
+                if not settings["files"]:
+                    raise MarketplaceAPIError("Выберите хотя бы один Excel-файл.")
+                platforms = {t for path in settings["files"] if (t := detect_report_type(path))}
+                if not platforms:
+                    raise MarketplaceAPIError("Не удалось определить тип выбранных отчётов.")
+                if platforms == {"wb"}:
+                    run_wb_pipeline(settings["files"], Path(settings["output_dir"]), settings["output_name"])
+                else:
+                    run_ozon_pipeline(settings["files"], Path(settings["output_dir"]), settings["output_name"])
+            destination = Path(settings["output_dir"])
+            root.after(0, lambda path=destination: complete(f"Отчёт сохранён в папке: {path}"))
+        except Exception as exc:
+            error_text = f"Ошибка: {exc}"
+            root.after(0, lambda text=error_text: complete(text, error=True))
+        finally:
+            for key, value in old_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def start():
+        if not Path(CONFIG_FILE).exists():
+            messagebox.showerror("Нужна настройка", "Создайте config.json с налоговой ставкой и себестоимостью перед запуском.", parent=root)
+            return
+        if not output_dir.get().strip():
+            messagebox.showerror("Папка сохранения", "Выберите папку для отчёта.", parent=root)
+            return
+        target_dir = Path(output_dir.get().strip())
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Папка сохранения", f"Не удалось создать папку: {exc}", parent=root)
+            return
+        generate.configure(state="disabled")
+        status.set("Получаю данные и формирую Excel…")
+        settings = {
+            "source": source.get(), "ozon_client": ozon_client.get().strip(),
+            "ozon_key": ozon_key.get().strip(), "wb_token": wb_token.get().strip(),
+            "files": list(selected_files), "output_dir": str(target_dir),
+            "output_name": output_name.get().strip(),
+        }
+        threading.Thread(target=work, args=(settings,), daemon=True).start()
+
+    generate.configure(command=start)
+    root.mainloop()
+
+
+def main():
+    try:
+        run_desktop_app()
+    except Exception as exc:
+        print(f"Окно интерфейса недоступно: {exc}")
+        run_console()
 
 
 if __name__ == "__main__":

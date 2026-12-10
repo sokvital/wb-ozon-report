@@ -12,6 +12,7 @@ env/
 # Packaging and tooling
 build/
 dist/
+dist_new/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
@@ -20,6 +21,7 @@ dist/
 # Local configuration and generated reports
 config.json
 report_*.xlsx
+reports/
 ~$*.xlsx
 
 # IDE and OS files
