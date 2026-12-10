@@ -52,11 +52,15 @@ def _api_post(url: str, headers: dict, payload: dict, timeout: int = 60, retries
             continue
         if response.status_code != 429:
             break
-        retry_after = response.headers.get("Retry-After", "")
+        # WB передаёт время ожидания в X-RateLimit-Retry, Ozon и другие API
+        # обычно используют Retry-After. Раньше заголовок WB игнорировался,
+        # поэтому повтор происходил слишком рано и снова получал 429.
+        retry_after = (response.headers.get("X-RateLimit-Retry")
+                       or response.headers.get("Retry-After", ""))
         try:
             delay = max(1, min(float(retry_after), 60))
         except ValueError:
-            delay = min(2 * attempt, 10)
+            delay = 60 if "wildberries.ru" in url else min(2 * attempt, 10)
         if attempt < retries:
             print(f"  Лимит API, жду {delay:g} сек. (попытка {attempt}/{retries})...")
             time.sleep(delay)
@@ -681,8 +685,8 @@ def build_wb_articles(df: pd.DataFrame) -> pd.DataFrame:
     """Агрегирует WB-отчёт по (Код номенклатуры, Артикул поставщика)."""
     rows = []
 
-    obosn_all = df.get("Обоснование для оплаты", pd.Series([""] * len(df))).fillna("").astype(str)
-    tip_all   = df.get("Тип документа", pd.Series([""] * len(df))).fillna("").astype(str)
+    obosn_all = df.get("Обоснование для оплаты", pd.Series("", index=df.index)).fillna("").astype(str)
+    tip_all   = df.get("Тип документа", pd.Series("", index=df.index)).fillna("").astype(str)
 
     is_storage = (obosn_all == "Хранение") | (tip_all == "Хранение")
     is_ads     = (obosn_all == "Удержание") | (tip_all == "Удержание")
@@ -701,35 +705,38 @@ def build_wb_articles(df: pd.DataFrame) -> pd.DataFrame:
             ["Код номенклатуры", "Артикул поставщика", "Предмет"],
             dropna=False):
 
-        obosn = g.get("Обоснование для оплаты", pd.Series([""] * len(g))).fillna("").astype(str)
-        tip   = g.get("Тип документа", pd.Series([""] * len(g))).fillna("").astype(str)
+        def column(name, default=0):
+            return g[name] if name in g.columns else pd.Series(default, index=g.index)
+
+        obosn = column("Обоснование для оплаты", "").fillna("").astype(str)
+        tip   = column("Тип документа", "").fillna("").astype(str)
         is_sale   = (obosn == "Продажа") | (tip == "Продажа")
         is_return = (obosn == "Возврат") | (tip == "Возврат")
 
-        qty_col = g.get("Кол-во", pd.Series([0] * len(g))).apply(_num)
+        qty_col = column("Кол-во").apply(_num)
         sales_total = float(qty_col[is_sale].sum()) - float(qty_col[is_return].sum())
         sales_gross = float(qty_col[is_sale].sum())
 
-        sklad = g.get("Склад", pd.Series([""] * len(g))).fillna("").astype(str)
+        sklad = column("Склад", "").fillna("").astype(str)
         is_fbs = sklad.str.contains("Склад поставщика", case=False, na=False)
 
         sales_fbs = (float(qty_col[is_sale & is_fbs].sum())
                      - float(qty_col[is_return & is_fbs].sum()))
         sales_fbo = sales_total - sales_fbs
 
-        ships   = float(g.get("Количество доставок", pd.Series([0] * len(g))).apply(_num).sum())
-        returns = float(g.get("Количество возврата", pd.Series([0] * len(g))).apply(_num).sum())
+        ships   = float(column("Количество доставок").apply(_num).sum())
+        returns = float(column("Количество возврата").apply(_num).sum())
 
         def _sum_col(col_name):
-            s = g.get(col_name, pd.Series([0] * len(g))).apply(_num)
+            s = column(col_name).apply(_num)
             return float(s.sum())
 
         def _net_col(col_name):
-            s = g.get(col_name, pd.Series([0] * len(g))).apply(_num)
+            s = column(col_name).apply(_num)
             return float(s[is_sale].sum()) - float(s[is_return].sum())
 
         def _sale_col(col_name):
-            s = g.get(col_name, pd.Series([0] * len(g))).apply(_num)
+            s = column(col_name).apply(_num)
             return float(s[is_sale].sum())
 
         pr_realized  = _net_col("Вайлдберриз реализовал Товар (Пр)")
@@ -762,12 +769,12 @@ def build_wb_articles(df: pd.DataFrame) -> pd.DataFrame:
         commission_pct_raw = avg("Размер кВВ, %")
         commission_pct = commission_pct_raw * 100 if 0 < commission_pct_raw < 2 else commission_pct_raw
 
-        retail = pd.to_numeric(g.get("Цена розничная", pd.Series([0] * len(g))),
+        retail = pd.to_numeric(column("Цена розничная"),
                                errors="coerce").fillna(0)
-        qty_for_spp = pd.to_numeric(g.get("Кол-во", pd.Series([0] * len(g))),
+        qty_for_spp = pd.to_numeric(column("Кол-во"),
                                     errors="coerce").fillna(0)
         pr_for_spp = pd.to_numeric(
-            g.get("Вайлдберриз реализовал Товар (Пр)", pd.Series([0] * len(g))),
+            column("Вайлдберриз реализовал Товар (Пр)"),
             errors="coerce").fillna(0)
         pr_sale     = float(pr_for_spp[is_sale].sum())
         retail_sale = float((retail * qty_for_spp)[is_sale].sum())
@@ -2047,8 +2054,8 @@ def run_desktop_app():
     last_default_name = [""]
 
     def update_default_name(*_):
-        tag = {"ozon": "Ozon", "wb": "WB", "files": "отчёт"}[source.get()]
-        default = f"report_{tag}_{period[0]}-{period[1]}.xlsx"
+        tag = {"ozon": "Ozon", "wb": "Wildberries", "files": "Отчёт"}[source.get()]
+        default = f"Отчёт_{tag}_{period[0]}_по_{period[1]}.xlsx"
         if not output_name.get().strip() or output_name.get() == last_default_name[0]:
             output_name.set(default)
         last_default_name[0] = default

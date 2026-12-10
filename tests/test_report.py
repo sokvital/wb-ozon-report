@@ -231,3 +231,19 @@ def test_build_wb_articles_net_sales_and_payout():
     assert result["Пр (выручка)"] == 2000
     assert result["К перечислению"] == 1700
     assert result["Итого к оплате"] == 1700
+
+
+def test_build_wb_articles_keeps_catalog_item_without_finance_columns():
+    source = pd.DataFrame(
+        {
+            "Предмет": ["Товар"], "Код номенклатуры": [123],
+            "Артикул поставщика": ["not-sold"], "Тип документа": [""],
+            "Обоснование для оплаты": [""], "Кол-во": [0],
+        },
+        index=[10],
+    )
+
+    result = report.build_wb_articles(source).iloc[0]
+
+    assert result["Артикул"] == "not-sold"
+    assert result["Продажи, шт"] == 0
