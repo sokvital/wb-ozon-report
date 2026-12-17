@@ -375,6 +375,372 @@ def is_open_in_excel(path: Path) -> bool:
 
 
 # ================================================================
+#                    WB: АКТ СВЕРКИ ИЗ PDF
+# ================================================================
+
+_ACT_DATE = r"\d{2}\.\d{2}\.\d{4}"
+_ACT_ROW = re.compile(rf"^({_ACT_DATE})\s+(.*)$")
+_ACT_PERIOD = re.compile(rf"за период:\s*с\s*({_ACT_DATE})г?\.?\s*по\s*({_ACT_DATE})г?", re.I)
+_ACT_AMOUNT = re.compile(r"(-?\s*[\d ]+,\d{2})\s*$")
+_ACT_DOCUMENT_ID = re.compile(r"\(([^()]+?)\s+от\s+\d{2}\.\d{2}\.\d{4}\)")
+
+
+def _act_money(value: str) -> float:
+    """Преобразует сумму из акта («- 1 234,50») в число."""
+    return float(value.replace(" ", "").replace(",", "."))
+
+
+def parse_wb_reconciliation_act(pdf_path: str | Path) -> tuple[dict, list[dict]]:
+    """Читает левую (WB) часть текстового PDF-акта сверки.
+
+    В акте строки с длинным названием документа переносятся на следующую
+    строку. Режим layout у pypdf сохраняет позиции колонок, что позволяет
+    отличить дебет от кредита и собрать переносы обратно в один документ.
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise MarketplaceAPIError(
+            "Для проверки PDF установите зависимость pypdf: pip install -r requirements.txt"
+        ) from exc
+
+    try:
+        pages = PdfReader(str(pdf_path)).pages
+        page_texts = [page.extract_text(extraction_mode="layout") or "" for page in pages]
+    except Exception as exc:
+        raise MarketplaceAPIError(f"Не удалось прочитать PDF-акт: {exc}") from exc
+
+    text = "\n".join(page_texts)
+    period = _ACT_PERIOD.search(text)
+    if not period:
+        raise MarketplaceAPIError("В PDF не найден период акта сверки WB.")
+
+    rows, pending_document = [], ""
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        match = _ACT_ROW.match(line.lstrip())
+        if match:
+            row_date, rest = match.group(1), match.group(2)
+            # В переносе сначала печатается начало названия документа, а на
+            # следующей строке - дата и его окончание: «... (123 от» / «дата)».
+            if pending_document and rest.startswith(row_date + ")"):
+                rows.append({"Дата": row_date, "_текст": pending_document + " " + rest, "_строка": line})
+                pending_document = ""
+            else:
+                rows.append({"Дата": row_date, "_текст": rest, "_строка": line})
+                pending_document = ""
+        elif line.strip() and not line.lstrip().startswith(("Сальдо", "Обороты", "По данным", "Дата")):
+            # Это начало перенесённого названия документа. Не включаем в него
+            # шапку и подписи акта - они не формируют строки проводок.
+            pending_document = line.strip()
+
+    parsed = []
+    for row in rows:
+        text_row = re.sub(r"\s+", " ", row["_текст"]).strip()
+        amount_match = _ACT_AMOUNT.search(text_row)
+        if not amount_match:
+            continue
+        amount_text = amount_match.group(1)
+        document = text_row[:amount_match.start()].strip()
+        # Колонки в PDF: дебет заканчивается около позиции 84, кредит
+        # начинается около позиции 96. Граница 95 устойчива и для переносов.
+        amount_pos = row["_строка"].rfind(amount_text)
+        debit = _act_money(amount_text) if amount_pos < 95 else 0.0
+        credit = _act_money(amount_text) if amount_pos >= 95 else 0.0
+        doc_id = _ACT_DOCUMENT_ID.search(document)
+        parsed.append({
+            "Дата": datetime.strptime(row["Дата"], "%d.%m.%Y").date(),
+            "Документ": document,
+            "Номер документа": doc_id.group(1).strip() if doc_id else "",
+            "Дебет акта, руб.": debit,
+            "Кредит акта, руб.": credit,
+        })
+
+    if not parsed:
+        raise MarketplaceAPIError("В PDF не найдены строки взаиморасчётов WB. Возможно, это скан без текстового слоя.")
+    return {
+        "date_from": datetime.strptime(period.group(1), "%d.%m.%Y").date().isoformat(),
+        "date_to": datetime.strptime(period.group(2), "%d.%m.%Y").date().isoformat(),
+    }, parsed
+
+
+def fetch_wb_sales_report_list(date_from: str, date_to: str, token: str) -> list[dict]:
+    """Получает недельные и ежедневные итоговые отчёты WB за период акта."""
+    url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/list"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+    reports = []
+    for period in ("weekly", "daily"):
+        offset = 0
+        while True:
+            data = _api_post(url, headers, {
+                "dateFrom": date_from, "dateTo": date_to,
+                "period": period, "limit": 1000, "offset": offset,
+            }) or []
+            if not isinstance(data, list):
+                raise MarketplaceAPIError("Неожиданный ответ списка финансовых отчётов WB.")
+            reports.extend(data)
+            if len(data) < 1000:
+                break
+            offset += len(data)
+            # Ограничение метода - один запрос в минуту.
+            time.sleep(60)
+        # Недельный и ежедневный срезы - два запроса одного метода.
+        if period == "weekly":
+            time.sleep(60)
+    return reports
+
+
+_WB_DETAIL_AMOUNT_FIELDS = (
+    "retailAmount", "forPay", "ppvzSalesCommission", "ppvzReward",
+    "acquiringFee", "deliveryService", "vw", "vwNds", "penalty",
+    "additionalPayment", "paidStorage", "deduction", "paidAcceptance",
+    "cashbackAmount", "cashbackDiscount", "cashbackCommissionChange",
+    "rebillLogisticCost", "agencyVat", "installmentCofinancingAmount",
+)
+
+
+def fetch_wb_detail_totals(date_from: str, date_to: str, token: str) -> dict[str, dict[str, float]]:
+    """Загружает детализацию одним периодом и суммирует поля по reportId.
+
+    `ppvzSalesCommission` - комиссия WB за реализацию. Именно она попадает
+    в проводку «Отчёт комитенту» в предоставленном акте, а `forPaySum` -
+    отдельный показатель выплаты и для этой проводки не подходит.
+    """
+    url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+    totals: dict[str, dict[str, float]] = {}
+    cursor, page_limit = 0, 100000
+    while True:
+        data = _api_post(url, headers, {
+            "dateFrom": date_from, "dateTo": date_to, "period": "weekly",
+            "limit": page_limit, "rrdId": cursor,
+            "fields": ["reportId", "rrdId", *_WB_DETAIL_AMOUNT_FIELDS],
+        })
+        if data is None:
+            break
+        if not isinstance(data, list):
+            raise MarketplaceAPIError("Неожиданный ответ детализации финансовых отчётов WB.")
+        if not data:
+            break
+        for item in data:
+            report_id = str(item.get("reportId", ""))
+            if not report_id:
+                continue
+            report_totals = totals.setdefault(report_id, {field: 0.0 for field in _WB_DETAIL_AMOUNT_FIELDS})
+            for field in _WB_DETAIL_AMOUNT_FIELDS:
+                report_totals[field] += _money(item.get(field))
+        if len(data) < page_limit:
+            break
+        next_cursor = data[-1].get("rrdId")
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+        # Лимит метода - один запрос в минуту. Пауза нужна только если акт
+        # настолько большой, что не поместился в одну страницу API.
+        time.sleep(60)
+    return totals
+
+
+def _wb_report_money(report: dict, field: str) -> float:
+    return _money(report.get(field))
+
+
+def _date_part(value) -> str:
+    """Приводит дату WB API с возможным временем к ISO-дате."""
+    return str(value or "")[:10]
+
+
+def match_wb_act_row_to_report(act_row: dict, reports: list[dict],
+                               sale_options: list[tuple[float, float, str]] | None = None) -> tuple[dict | None, str, tuple[float, float, str] | None]:
+    """Находит недельный отчёт WB по дате его окончания, а не номеру проводки.
+
+    Номера в строках «Отчёт комитенту» и «Отчёт о розничных продажах» - это
+    номера бухгалтерских документов РВБ. Они не совпадают с API `reportId`.
+    В акте дата таких документов соответствует `dateTo` недельного отчёта.
+    """
+    act_date = act_row["Дата"].isoformat()
+    candidates = [report for report in reports if _date_part(report.get("dateTo")) == act_date]
+    if sale_options:
+        def exact_matches(pool):
+            return [(report, option) for report in pool for option in sale_options
+                    if abs(_wb_report_money(report, "retailAmountSum") - option[0]) < 0.01]
+
+        matches = exact_matches(candidates)
+        primary_matches = [match for match in matches if int(match[0].get("reportType") or 1) == 1]
+        if len(primary_matches) == 1:
+            report, option = primary_matches[0]
+            return report, "Совпадает: dateTo и сумма продаж", option
+        if len(matches) == 1:
+            report, option = matches[0]
+            return report, "Совпадает: dateTo и сумма продаж", option
+
+        # В бухгалтерском акте дата проводки иногда отличается от окончания
+        # отчётного периода. Допускаем только уникальное точное совпадение
+        # суммы в ближайшие 21 день; «ближайшие по сумме» отчёты не берём.
+        window_start = act_row["Дата"] - timedelta(days=21)
+        window_end = act_row["Дата"] + timedelta(days=21)
+        nearby = [report for report in reports
+                  if window_start <= datetime.fromisoformat(_date_part(report.get("dateTo"))).date() <= window_end]
+        matches = exact_matches(nearby)
+        if len(matches) == 1:
+            report, option = matches[0]
+            return report, "Совпадает по сумме; дата проводки отличается", option
+        if matches:
+            return None, f"Несколько точных совпадений WB: {len(matches)}", None
+        return None, "Нет точного совпадения отчёта WB по дате и сумме продаж", None
+    primary = [report for report in candidates if int(report.get("reportType") or 1) == 1]
+    candidates = primary or candidates
+    if len(candidates) == 1:
+        return candidates[0], "Сопоставлено по dateTo отчёта WB", None
+    return None, f"Найдено несколько отчётов WB на дату: {len(candidates)}", None
+
+
+def _act_operation_adjustments(act_rows: list[dict]) -> dict[str, float]:
+    """Возвращает операции, которые корректируют продажи в акте за дату.
+
+    В акте «Операция» идёт отдельной проводкой: только кредитовая операция
+    увеличивает сумму продаж в отчёте WB. Дебетовые операции - самостоятельные
+    списания, их нельзя вычитать из продаж.
+    """
+    adjustments: dict[str, float] = {}
+    for row in act_rows:
+        if row["Документ"].startswith("Операция"):
+            key = row["Дата"].isoformat()
+            adjustments[key] = adjustments.get(key, 0.0) + row["Кредит акта, руб."]
+    return adjustments
+
+
+def _act_sale_options(row: dict, act_rows: list[dict]) -> list[tuple[float, float, str]]:
+    """Варианты суммы продаж с относящимися к ней операциями акта.
+
+    Базовый вариант учитывает кредитовые операции. Если отчёт WB не совпал
+    по дате, отдельная дебетовая операция проверяется лишь как точная
+    корректировка суммы - это нужно для отложенных бухгалтерских проводок.
+    """
+    date_key = row["Дата"].isoformat()
+    sales = row["Кредит акта, руб."] or row["Дебет акта, руб."]
+    credit_adjustment = _act_operation_adjustments(act_rows).get(date_key, 0.0)
+    options = [(sales + credit_adjustment, credit_adjustment, "Кредитовые операции")]
+    for operation in act_rows:
+        if operation["Дата"].isoformat() != date_key or not operation["Документ"].startswith("Операция"):
+            continue
+        debit = operation["Дебет акта, руб."]
+        if debit:
+            options.append((sales + credit_adjustment + debit, credit_adjustment + debit,
+                            f"Кредитовые операции + дебетовая операция {debit:.2f}"))
+    return options
+
+
+def write_wb_reconciliation_book(output_path: Path, act_info: dict, act_rows: list[dict], reports: list[dict]) -> Path:
+    """Создаёт книгу: расхождения, все строки акта и исходные итоги WB API."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Расхождения"
+    ws.append(["Проверка акта сверки WB", ""])
+    ws.append(["Период акта", f"{act_info['date_from']} — {act_info['date_to']}"])
+    ws.append(["Источник API", "WB Финансы: список отчётов реализации"])
+    ws.append([])
+    headers = ["Дата акта", "Документ продаж", "Номер документа", "reportId WB API",
+               "Продажи в акте", "Операции акта", "Итого по акту", "Продажи WB API",
+               "Разница", "Статус"]
+    ws.append(headers)
+    style_header(ws, 5, len(headers), row_height=32)
+
+    retail_rows = [row for row in act_rows if row["Документ"].startswith("Отчет о розничных продажах")]
+    for row in retail_rows:
+        act_sales = row["Кредит акта, руб."] or row["Дебет акта, руб."]
+        sale_options = _act_sale_options(row, act_rows)
+        report, match_status, selected_option = match_wb_act_row_to_report(row, reports, sale_options)
+        expected_sales, operation_amount, operation_note = selected_option or sale_options[0]
+        if report:
+            report_id = str(report.get("reportId", ""))
+            api_amount = _wb_report_money(report, "retailAmountSum")
+            difference = expected_sales - api_amount
+            status = ("Совпадает" if abs(difference) < 0.01 else "Расхождение") + "; " + match_status + f" ({operation_note})"
+        else:
+            report_id = api_amount = difference = None
+            status = match_status
+        ws.append([row["Дата"], row["Документ"], row["Номер документа"], report_id,
+                   act_sales, operation_amount, expected_sales, api_amount, difference, status])
+
+    for row in ws.iter_rows(min_row=6, min_col=1, max_col=1):
+        row[0].number_format = "DD.MM.YYYY"
+    for row in ws.iter_rows(min_row=6, min_col=5, max_col=9):
+        for cell in row:
+            cell.number_format = FMT_MONEY
+    autosize(ws)
+    ws.freeze_panes = "A6"
+    ws.auto_filter.ref = f"A5:J{max(5, ws.max_row)}"
+
+    act_ws = wb.create_sheet("Строки акта")
+    act_headers = ["Дата", "Документ", "Номер документа", "Дебет, руб.", "Кредит, руб.", "Проверка через API"]
+    act_ws.append(act_headers)
+    style_header(act_ws, 1, len(act_headers), row_height=32)
+    for row in act_rows:
+        if row["Документ"].startswith("Отчет комитенту"):
+            check = "Нет прямого соответствия в API отчётов WB - не включается в сверку продаж"
+        elif row["Документ"].startswith("Отчет о розничных продажах"):
+            check = "Сверяется с retailAmountSum с учётом «Операций» того же дня"
+        elif row["Документ"].startswith("Операция"):
+            check = "Корректирует продажи отчёта WB той же даты"
+        else:
+            check = "Нет прямого поля в API финансовых отчётов"
+        act_ws.append([row["Дата"], row["Документ"], row["Номер документа"],
+                       row["Дебет акта, руб."], row["Кредит акта, руб."], check])
+    for row in act_ws.iter_rows(min_row=2, min_col=1, max_col=1):
+        row[0].number_format = "DD.MM.YYYY"
+    for row in act_ws.iter_rows(min_row=2, min_col=4, max_col=5):
+        for cell in row:
+            cell.number_format = FMT_MONEY
+    autosize(act_ws)
+    act_ws.freeze_panes = "A2"
+    act_ws.auto_filter.ref = f"A1:F{act_ws.max_row}"
+
+    api_ws = wb.create_sheet("WB API - итоги отчётов")
+    api_headers = ["reportId", "dateFrom", "dateTo", "createDate", "Валюта", "Продажи", "К выплате", "Банковская выплата", "Логистика", "Хранение", "Приёмка", "Удержания", "Штрафы", "Доплата"]
+    api_ws.append(api_headers)
+    style_header(api_ws, 1, len(api_headers), row_height=32)
+    for report in reports:
+        api_ws.append([
+            str(report.get("reportId", "")), report.get("dateFrom", ""), report.get("dateTo", ""), report.get("createDate", ""), report.get("currency", ""),
+            _wb_report_money(report, "retailAmountSum"), _wb_report_money(report, "forPaySum"), _wb_report_money(report, "bankPaymentSum"),
+            _wb_report_money(report, "deliveryServiceSum"), _wb_report_money(report, "paidStorageSum"), _wb_report_money(report, "paidAcceptanceSum"),
+            _wb_report_money(report, "deductionSum"), _wb_report_money(report, "penaltySum"), _wb_report_money(report, "additionalPaymentSum"),
+        ])
+    for row in api_ws.iter_rows(min_row=2, min_col=6, max_col=14):
+        for cell in row:
+            cell.number_format = FMT_MONEY
+    autosize(api_ws)
+    api_ws.freeze_panes = "A2"
+    api_ws.auto_filter.ref = f"A1:N{max(1, api_ws.max_row)}"
+
+    diagnostic_ws = wb.create_sheet("Диагностика")
+    diagnostic_ws.append(["Проверка получения отчётов WB API", "Значение"])
+    style_header(diagnostic_ws, 1, 2, row_height=28)
+    diagnostic_ws.append(["Период из PDF-акта", f"{act_info['date_from']} — {act_info['date_to']}"])
+    diagnostic_ws.append(["Получено отчётов из WB API", len(reports)])
+    diagnostic_ws.append(["Как сопоставляются продажи", "Продажи акта + операции этой даты = retailAmountSum WB"])
+    diagnostic_ws.append(["Отчёт комитенту", "Не сверяется: в API финансовых отчётов нет прямого поля этой проводки"])
+    diagnostic_ws.append([])
+    diagnostic_ws.append(["Дата dateTo отчёта WB", "reportId"])
+    style_header(diagnostic_ws, 7, 2, row_height=28)
+    for report in reports:
+        diagnostic_ws.append([_date_part(report.get("dateTo")), str(report.get("reportId", ""))])
+    autosize(diagnostic_ws)
+    diagnostic_ws.freeze_panes = "A8"
+
+    return safe_save(wb, output_path)
+
+
+def check_wb_reconciliation_act(pdf_path: str | Path, token: str, output_path: str | Path) -> Path:
+    if not token:
+        raise MarketplaceAPIError("Введите токен WB с категорией «Финансы».")
+    act_info, act_rows = parse_wb_reconciliation_act(pdf_path)
+    reports = fetch_wb_sales_report_list(act_info["date_from"], act_info["date_to"], token)
+    return write_wb_reconciliation_book(Path(output_path), act_info, act_rows, reports)
+
+
+# ================================================================
 #               ОПРЕДЕЛЕНИЕ ТИПА ОТЧЁТА
 # ================================================================
 
@@ -2149,15 +2515,24 @@ def run_desktop_app():
     actions.grid(row=4, column=0, sticky="ew", pady=(12, 0))
     generate = ttk.Button(actions, text="Сформировать отчёт")
     generate.pack(side="left")
+    check_act = ttk.Button(actions, text="Проверить акт сверки…")
+    check_act.pack(side="left", padx=(8, 0))
     ttk.Label(actions, textvariable=status, wraplength=620).pack(side="left", padx=12)
 
-    def complete(message, error=False):
+    def complete(message, error=False, open_path: Path | None = None):
         generate.configure(state="normal")
+        check_act.configure(state="normal")
         status.set(message)
         if error:
             messagebox.showerror("Отчёт не сформирован", message, parent=root)
         else:
             messagebox.showinfo("Готово", message, parent=root)
+            if open_path and messagebox.askyesno(
+                    "Открыть файл", "Открыть таблицу сверки в Excel сейчас?", parent=root):
+                try:
+                    os.startfile(open_path)  # type: ignore[attr-defined]
+                except OSError as exc:
+                    messagebox.showerror("Открытие файла", f"Не удалось открыть Excel-файл: {exc}", parent=root)
 
     def work(settings):
         old_env = {key: os.environ.get(key) for key in
@@ -2218,7 +2593,44 @@ def run_desktop_app():
         }
         threading.Thread(target=work, args=(settings,), daemon=True).start()
 
+    def start_act_check():
+        pdf_path = filedialog.askopenfilename(
+            parent=root, title="Выберите акт сверки Wildberries в PDF",
+            filetypes=[("PDF-файлы", "*.pdf"), ("Все файлы", "*.*")],
+        )
+        if not pdf_path:
+            return
+        if not wb_token.get().strip():
+            messagebox.showerror(
+                "Токен WB", "Введите токен WB с категорией «Финансы» для сверки акта.",
+                parent=root,
+            )
+            return
+        default_name = f"Сверка_WB_{Path(pdf_path).stem}.xlsx"
+        destination = filedialog.asksaveasfilename(
+            parent=root, title="Куда сохранить таблицу расхождений",
+            initialdir=output_dir.get() or str(BASE_DIR / "reports"), initialfile=default_name,
+            defaultextension=".xlsx", filetypes=[("Excel-файлы", "*.xlsx")],
+        )
+        if not destination:
+            return
+        generate.configure(state="disabled")
+        check_act.configure(state="disabled")
+        status.set("Читаю акт и сверяю его с финансовыми отчётами WB…")
+
+        def work_act():
+            try:
+                actual_path = check_wb_reconciliation_act(pdf_path, wb_token.get().strip(), destination)
+                root.after(0, lambda path=actual_path: complete(
+                    f"Таблица сверки сохранена: {path}", open_path=path))
+            except Exception as exc:
+                error_text = f"Ошибка проверки акта: {exc}"
+                root.after(0, lambda text=error_text: complete(text, error=True))
+
+        threading.Thread(target=work_act, daemon=True).start()
+
     generate.configure(command=start)
+    check_act.configure(command=start_act_check)
     root.mainloop()
 
 

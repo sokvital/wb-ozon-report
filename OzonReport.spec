@@ -6,7 +6,9 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    # PDF-акт разбирается ленивым импортом, поэтому PyInstaller не видит
+    # пакет автоматически. Явно включаем его в Windows-сборку.
+    hiddenimports=['pypdf'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
