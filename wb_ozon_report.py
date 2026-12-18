@@ -98,6 +98,24 @@ def _ask_secret(prompt: str, env_name: str) -> str:
     return input(prompt).strip()
 
 
+def _clean_wb_token(value: str) -> str:
+    """Очищает токен WB от распространённых артефактов копирования."""
+    token = (value or "").strip().strip("\"'")
+    token = token.replace("\ufeff", "").replace("\u200b", "")
+    if token.lower().startswith("authorization:"):
+        token = token.split(":", 1)[1].strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise MarketplaceAPIError(
+            "Токен WB содержит кириллицу или текст вместе с токеном. "
+            "Вставьте только значение API-токена из кабинета WB."
+        ) from exc
+    return token
+
+
 def ask_period_calendar(parent=None) -> tuple[str, str] | None:
     """Диалог выбора диапазона дат без сторонних библиотек."""
     try:
@@ -466,6 +484,7 @@ def parse_wb_reconciliation_act(pdf_path: str | Path) -> tuple[dict, list[dict]]
 
 def fetch_wb_sales_report_list(date_from: str, date_to: str, token: str) -> list[dict]:
     """Получает недельные и ежедневные итоговые отчёты WB за период акта."""
+    token = _clean_wb_token(token)
     url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/list"
     headers = {"Authorization": token, "Content-Type": "application/json"}
     reports = []
@@ -506,6 +525,7 @@ def fetch_wb_detail_totals(date_from: str, date_to: str, token: str) -> dict[str
     в проводку «Отчёт комитенту» в предоставленном акте, а `forPaySum` -
     отдельный показатель выплаты и для этой проводки не подходит.
     """
+    token = _clean_wb_token(token)
     url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed"
     headers = {"Authorization": token, "Content-Type": "application/json"}
     totals: dict[str, dict[str, float]] = {}
@@ -550,6 +570,41 @@ def _date_part(value) -> str:
     return str(value or "")[:10]
 
 
+def _report_period_days(report: dict) -> int:
+    """Длительность отчёта WB: недельный отчёт приоритетнее дневного."""
+    try:
+        return (datetime.fromisoformat(_date_part(report.get("dateTo"))).date()
+                - datetime.fromisoformat(_date_part(report.get("dateFrom"))).date()).days
+    except ValueError:
+        return -1
+
+
+def _choose_exact_wb_match(matches: list[tuple[dict, tuple[float, float, str]]],
+                           act_date: date) -> tuple[dict, tuple[float, float, str], str]:
+    """Выбирает один отчёт по прозрачному правилу, без случайных совпадений.
+
+    Один и тот же итог иногда приходит в API в нескольких представлениях. Для
+    сверки берём отчёт типа 1, затем самый длинный период (обычно неделя), а
+    далее ближайший к дате проводки. Последний ключ нужен лишь для стабильного
+    порядка при полностью одинаковых ответах API.
+    """
+    def match_key(match):
+        report, _ = match
+        try:
+            report_date = datetime.fromisoformat(_date_part(report.get("dateTo"))).date()
+            date_distance = abs((report_date - act_date).days)
+        except ValueError:
+            date_distance = 10 ** 6
+        report_type = str(report.get("reportType", ""))
+        return (0 if report_type == "1" else 1,
+                -_report_period_days(report), date_distance,
+                str(report.get("reportId", "")))
+
+    report, option = min(matches, key=match_key)
+    note = "Выбран недельный отчёт WB" if _report_period_days(report) >= 6 else "Выбран отчёт WB"
+    return report, option, note
+
+
 def match_wb_act_row_to_report(act_row: dict, reports: list[dict],
                                sale_options: list[tuple[float, float, str]] | None = None) -> tuple[dict | None, str, tuple[float, float, str] | None]:
     """Находит недельный отчёт WB по дате его окончания, а не номеру проводки.
@@ -566,13 +621,9 @@ def match_wb_act_row_to_report(act_row: dict, reports: list[dict],
                     if abs(_wb_report_money(report, "retailAmountSum") - option[0]) < 0.01]
 
         matches = exact_matches(candidates)
-        primary_matches = [match for match in matches if int(match[0].get("reportType") or 1) == 1]
-        if len(primary_matches) == 1:
-            report, option = primary_matches[0]
-            return report, "Совпадает: dateTo и сумма продаж", option
-        if len(matches) == 1:
-            report, option = matches[0]
-            return report, "Совпадает: dateTo и сумма продаж", option
+        if matches:
+            report, option, selection_note = _choose_exact_wb_match(matches, act_row["Дата"])
+            return report, f"Совпадает: dateTo и сумма продаж. {selection_note}", option
 
         # В бухгалтерском акте дата проводки иногда отличается от окончания
         # отчётного периода. Допускаем только уникальное точное совпадение
@@ -582,11 +633,9 @@ def match_wb_act_row_to_report(act_row: dict, reports: list[dict],
         nearby = [report for report in reports
                   if window_start <= datetime.fromisoformat(_date_part(report.get("dateTo"))).date() <= window_end]
         matches = exact_matches(nearby)
-        if len(matches) == 1:
-            report, option = matches[0]
-            return report, "Совпадает по сумме; дата проводки отличается", option
         if matches:
-            return None, f"Несколько точных совпадений WB: {len(matches)}", None
+            report, option, selection_note = _choose_exact_wb_match(matches, act_row["Дата"])
+            return report, f"Совпадает по сумме; дата проводки отличается. {selection_note}", option
         return None, "Нет точного совпадения отчёта WB по дате и сумме продаж", None
     primary = [report for report in candidates if int(report.get("reportType") or 1) == 1]
     candidates = primary or candidates
@@ -631,6 +680,22 @@ def _act_sale_options(row: dict, act_rows: list[dict]) -> list[tuple[float, floa
     return options
 
 
+def _act_operations_description(act_rows: list[dict], date_key: str) -> str:
+    """Читаемое перечисление проводок акта, видимых в строке сверки."""
+    parts = []
+    for operation in act_rows:
+        if operation["Дата"].isoformat() != date_key or not operation["Документ"].startswith("Операция"):
+            continue
+        document = operation["Документ"]
+        debit = operation["Дебет акта, руб."]
+        credit = operation["Кредит акта, руб."]
+        if credit:
+            parts.append(f"{document}: +{credit:.2f}")
+        if debit:
+            parts.append(f"{document}: дебет {debit:.2f} (не включён в продажи)")
+    return "; ".join(parts) if parts else "Операций на дату нет"
+
+
 def write_wb_reconciliation_book(output_path: Path, act_info: dict, act_rows: list[dict], reports: list[dict]) -> Path:
     """Создаёт книгу: расхождения, все строки акта и исходные итоги WB API."""
     wb = Workbook()
@@ -639,10 +704,10 @@ def write_wb_reconciliation_book(output_path: Path, act_info: dict, act_rows: li
     ws.append(["Проверка акта сверки WB", ""])
     ws.append(["Период акта", f"{act_info['date_from']} — {act_info['date_to']}"])
     ws.append(["Источник API", "WB Финансы: список отчётов реализации"])
-    ws.append([])
-    headers = ["Дата акта", "Документ продаж", "Номер документа", "reportId WB API",
-               "Продажи в акте", "Операции акта", "Итого по акту", "Продажи WB API",
-               "Разница", "Статус"]
+    ws.append(["Формулы", "Итого акта = Продажи по акту + Операции акта; Разница = Итого акта − retailAmountSum WB API"])
+    headers = ["Дата акта", "Документ продаж", "Номер документа", "reportId WB API", "Период отчёта WB API",
+               "Продажи по акту", "Операции акта", "Итого акта (формула)",
+               "Продажи WB API (retailAmountSum)", "Разница (формула)", "Комментарий"]
     ws.append(headers)
     style_header(ws, 5, len(headers), row_height=32)
 
@@ -654,23 +719,33 @@ def write_wb_reconciliation_book(output_path: Path, act_info: dict, act_rows: li
         expected_sales, operation_amount, operation_note = selected_option or sale_options[0]
         if report:
             report_id = str(report.get("reportId", ""))
+            report_period = f"{_date_part(report.get('dateFrom'))} — {_date_part(report.get('dateTo'))}"
             api_amount = _wb_report_money(report, "retailAmountSum")
             difference = expected_sales - api_amount
-            status = ("Совпадает" if abs(difference) < 0.01 else "Расхождение") + "; " + match_status + f" ({operation_note})"
+            if abs(difference) < 0.01:
+                comment = f"Совпадает: разница равна нулю. {match_status}. Учтено: {operation_note}."
+            else:
+                comment = ("Есть расхождение: формула сравнивает итог акта с retailAmountSum WB API. "
+                           f"{match_status}. Учтено: {operation_note}.")
         else:
-            report_id = api_amount = difference = None
-            status = match_status
-        ws.append([row["Дата"], row["Документ"], row["Номер документа"], report_id,
-                   act_sales, operation_amount, expected_sales, api_amount, difference, status])
+            report_id = report_period = api_amount = difference = None
+            comment = f"Разница не рассчитана: {match_status}."
+
+        excel_row = ws.max_row + 1
+        ws.append([row["Дата"], row["Документ"], row["Номер документа"], report_id, report_period,
+                   act_sales, operation_amount, None, api_amount, None,
+                   f"{comment} Проводки акта: {_act_operations_description(act_rows, row['Дата'].isoformat())}"])
+        ws.cell(excel_row, 8, f"=SUM(F{excel_row}:G{excel_row})")
+        ws.cell(excel_row, 10, f'=IF(I{excel_row}="","",H{excel_row}-I{excel_row})')
 
     for row in ws.iter_rows(min_row=6, min_col=1, max_col=1):
         row[0].number_format = "DD.MM.YYYY"
-    for row in ws.iter_rows(min_row=6, min_col=5, max_col=9):
+    for row in ws.iter_rows(min_row=6, min_col=6, max_col=10):
         for cell in row:
             cell.number_format = FMT_MONEY
     autosize(ws)
     ws.freeze_panes = "A6"
-    ws.auto_filter.ref = f"A5:J{max(5, ws.max_row)}"
+    ws.auto_filter.ref = f"A5:K{max(5, ws.max_row)}"
 
     act_ws = wb.create_sheet("Строки акта")
     act_headers = ["Дата", "Документ", "Номер документа", "Дебет, руб.", "Кредит, руб.", "Проверка через API"]
@@ -729,6 +804,7 @@ def write_wb_reconciliation_book(output_path: Path, act_info: dict, act_rows: li
     autosize(diagnostic_ws)
     diagnostic_ws.freeze_panes = "A8"
 
+    wb.calculation = CalcProperties(fullCalcOnLoad=True)
     return safe_save(wb, output_path)
 
 
@@ -1382,6 +1458,7 @@ def fetch_wb_catalog() -> list[dict]:
     token = _ask_secret("Токен WB с доступом «Контент» (не сохраняется): ", "WB_CONTENT_TOKEN")
     if not token:
         raise MarketplaceAPIError("Для полного списка WB нужен токен категории «Контент».")
+    token = _clean_wb_token(token)
     url = "https://content-api.wildberries.ru/content/v2/get/cards/list"
     headers = {"Authorization": token, "Content-Type": "application/json"}
     cursor, rows = {}, []
@@ -1409,6 +1486,7 @@ def fetch_wb_api(date_from: str, date_to: str) -> pd.DataFrame:
     token = _ask_secret("Токен WB с доступом «Финансы» (не сохраняется): ", "WB_API_TOKEN")
     if not token:
         raise MarketplaceAPIError("Для WB нужен токен категории «Финансы».")
+    token = _clean_wb_token(token)
     url = "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed"
     headers = {"Authorization": token, "Content-Type": "application/json"}
     field_map = {
